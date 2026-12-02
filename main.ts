@@ -506,7 +506,11 @@ function liveTarget(state: BarsState, seq: number): number {
   // tracker, or a later top-up would read it as a near-zero cost basis.
   if (qty > 0n && val >= 1) {
     if (rideCost === 0) {
-      rideCost = val;
+      // The ride is judged against what was paid for it, not the mark on
+      // the first held bar: the fill's fee and slippage already sit between
+      // the two, and a take-profit off the mark fires a day too early.
+      const basis = state.positions.get(SYM)?.cost ?? 0n;
+      rideCost = basis > 0n ? Number(basis) / 1e6 : val;
       ridePeak = val;
     }
     if (val > ridePeak) ridePeak = val;
@@ -572,7 +576,7 @@ function sizeOrder(state: BarsState, target: number): OrderInput[] {
     if (q > qty) q = qty;
     if (q <= 0n) return [];
     if ((q * closeRaw) / 10000000n < MIN_NOTIONAL) return [];
-    return [{ side: 'sell', symbol: SYM, qty: q.toString(), max_slippage_bps: SLIP_BPS }];
+    return [{ side: 'sell', symbol: SYM, qty: q.toString(), max_slippage_bps: DEV_SLIP_BPS }];
   }
   return [];
 }
@@ -612,7 +616,7 @@ await runBars({
     if (tripped) {
       const qty = heldQty(state);
       if (qty > 0n) {
-        return [{ side: 'sell', symbol: SYM, qty: qty.toString(), max_slippage_bps: SLIP_BPS }];
+        return [{ side: 'sell', symbol: SYM, qty: qty.toString(), max_slippage_bps: DEV_SLIP_BPS }];
       }
       return [];
     }
