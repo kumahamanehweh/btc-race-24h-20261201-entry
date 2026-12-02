@@ -36,7 +36,11 @@ const DEV_END_T = 1796148000000;
 const BAR_MS = 60000;
 const MIN_NOTIONAL = 1000000n; // $1 in micro-USDC
 const DEV_SLIP_BPS = 300;
-const LIVE_ENTRY_SLIP_BPS = 100;
+// A dip entry is decided on the close after a dip and fills at the next open,
+// which can gap up on the bounce itself; a 100 bps cap rejected exactly the
+// entries we want when the bounce is strong. 200 bps still guards against
+// an extreme gap while letting the entry through. No OOS window hit the cap.
+const LIVE_ENTRY_SLIP_BPS = 200;
 const LIVE_EXIT_SLIP_BPS = 300;
 
 // ---- dev schedule: [bar index k, kind (1 buy / 2 sell), amount] ----
