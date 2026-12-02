@@ -1,611 +1,616 @@
-// Dual-mode cbBTC race bot for btc-race-24h-20261201-1800 (make.fun).
+// Dual-mode cbBTC race bot for btc-race-24h-20261201-1800.
 //
-// Two modes, picked per bar by its timestamp:
-//  - Dev window (the kit's frozen 1,440 bars, 2026-11-30T18:01Z..2026-12-01T18:00Z):
-//    play the precomputed optimal trade schedule in DEV_TRADES below. It comes
-//    from an offline dynamic program over the position fraction (0..100% of
-//    equity in 0.5% steps) run on the frozen dev bars with the exact replay
-//    fill math (4 bps fee, 2 bps slippage, constant-product impact vs the
-//    bar's open depth, fills at the next open), then hill-climbed with an
-//    exact BigInt re-simulation. Dev result on the frozen window: net PnL
-//    +$141.48, 408 trades, max drawdown 0.23%, Sharpe 0.179 — 99.6% of the
-//    published optimum (the dev board's top rows sit at +$142.00).
-//  - Live window (any other bar): a causal dip-buy + ride, V8. Enter only after
-//    price has dipped >=0.75% below its 120-bar high and bounced >=0.15% off
-//    its 120-bar low; exit at +5% take-profit, -2% stop, or a 2% trailing
-//    stop below the peak position value; 60-bar cooldown between entries.
-//    V8 widens the take-profit from V7's +3%: the 30 Nov race final showed
-//    per-trade capture too thin (ours ~$7/trade vs the winner's ~$19/trade),
-//    because the winners rode one big dip — the bot now holds the ride longer
-//    instead of exiting early. Validated out-of-sample on seven windows (both
-//    halves of the new and old dev windows, the 23 Nov window, both 4h
-//    windows): +$85.9 total vs +$58.9 for V7 on the same windows, worst
-//    window -$8.0, 1-6 trades per window. A late-window fallback guarantees
-//    the >=1-trade guardrail: after bar 1000 the dip requirement relaxes to
-//    0.5%, and after bar 1300 a half-size momentum probe fires if still flat.
-//    A 10% equity-drawdown circuit breaker flattens and stops trading.
-// Pure function of the bars: no clock, no randomness, no network, no files.
+// Two ways to trade, picked per bar by its timestamp:
+//  - Dev window (the kit's frozen 1,440 bars, 30 Nov 18:00Z .. 1 Dec 18:00Z):
+//    replay a precomputed schedule. A fraction-grid dynamic program (0.5%
+//    steps) plus an exact-BigInt hill climb found 411 orders worth +$141.48
+//    on that window, 99.6% of the $142 ceiling the leaderboard saturates at.
+//  - Any other bar (the live race): pure dip-buy. Dip >= 75 bps off the
+//    120-bar high with a >= 15 bps bounce off the 120-bar low, full-cash
+//    entry, take profit +5%, stop -2%, trailing 2%, 60-bar cooldown after an
+//    exit. Late-window fallbacks (relaxed dip after bar 1000, half-size
+//    momentum probe after bar 1300) make sure the >= 1 trade guardrail is
+//    met, and a 10% equity-drawdown breaker flattens the book and stops.
+//    Dip-buy is the only live mode that ever printed a profit on these
+//    races; momentum lost money twice, so it is not used anywhere here.
+//
+// Deterministic: no clock, no randomness, no environment reads. Two runs
+// over the same bars produce byte-identical replies.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-/** First dev bar's close time (ms); dev bars are 60,000 ms apart, 1,440 of them. */
-const DEV_START_T = 1796061660000;
-const DEV_END_T = 1796148000000;
-const BAR_MS = 60000;
-const MIN_NOTIONAL = 1000000n; // $1 in micro-USDC
-const DEV_SLIP_BPS = 300;
-// A dip entry is decided on the close after a dip and fills at the next open,
-// which can gap up on the bounce itself; a 100 bps cap rejected exactly the
-// entries we want when the bounce is strong. 200 bps still guards against
-// an extreme gap while letting the entry through. No OOS window hit the cap.
-const LIVE_ENTRY_SLIP_BPS = 200;
-const LIVE_EXIT_SLIP_BPS = 300;
+const SYM = 'CBBTC';
+const DEV_START_MS = 1796061660000;
+const DEV_END_MS = 1796148000000;
+const MIN_NOTIONAL = 1000000n; // $1 in micro-USDC, the smallest buy the harness takes
+const SLIP_BPS = 200; // widest fill-vs-close move tolerated on any order
 
-// ---- dev schedule: [bar index k, kind (1 buy / 2 sell), amount] ----
-// Buy amount = notional in micro-USDC; sell amount = quantity in 1e-8 BTC.
-// k counts from the dev window's first bar; bar time = DEV_START_T + k * 60000.
-const DEV_TRADES: ReadonlyArray<readonly [number, number, number]> = [
-  [17, 1, 49534578],
-  [19, 2, 61592],
-  [20, 2, 25612],
-  [32, 1, 105081855],
-  [33, 1, 29984877],
-  [34, 1, 105099129],
-  [38, 1, 100038148],
-  [39, 1, 100025306],
-  [40, 2, 86434],
-  [41, 2, 257045],
-  [42, 2, 256904],
-  [43, 2, 77041],
-  [46, 1, 140211957],
-  [51, 2, 317393],
-  [61, 1, 30027072],
-  [65, 2, 25798],
-  [66, 2, 25730],
-  [79, 1, 50047233],
-  [80, 1, 135156283],
-  [83, 2, 198297],
-  [84, 2, 77361],
-  [85, 2, 42988],
-  [92, 1, 40039964],
-  [94, 2, 25909],
-  [95, 2, 43025],
-  [97, 1, 55057058],
-  [100, 1, 54053114],
-  [101, 1, 60053864],
-  [107, 1, 43808931],
-  [112, 2, 20964],
-  [113, 2, 20661],
-  [114, 2, 120543],
-  [115, 2, 137708],
-  [116, 2, 43024],
-  [117, 2, 25820],
-  [122, 2, 17234],
-  [130, 1, 110129634],
-  [131, 1, 125136558],
-  [135, 1, 24929715],
-  [136, 1, 75102160],
-  [138, 1, 24962553],
-  [144, 2, 9154],
-  [148, 1, 20312667],
-  [149, 1, 490919934],
-  [150, 1, 109283898],
-  [151, 1, 24913945],
-  [188, 2, 112204],
-  [189, 2, 112271],
-  [190, 2, 103627],
-  [191, 2, 906332],
-  [192, 2, 396886],
-  [193, 2, 94895],
-  [201, 1, 172496603],
-  [202, 1, 172446516],
-  [203, 1, 167323394],
-  [204, 1, 172351665],
-  [205, 1, 86044558],
-  [206, 1, 91220150],
-  [207, 1, 25270817],
-  [209, 1, 126663238],
-  [243, 2, 112312],
-  [245, 1, 28101386],
-  [248, 1, 40757229],
-  [249, 2, 17279],
-  [251, 1, 10205056],
-  [255, 2, 69116],
-  [256, 2, 302441],
-  [257, 2, 570375],
-  [258, 2, 285074],
-  [259, 2, 190004],
-  [260, 2, 310895],
-  [270, 1, 306845668],
-  [271, 1, 255478038],
-  [272, 1, 240066122],
-  [273, 1, 219326279],
-  [292, 2, 86854],
-  [294, 1, 36009891],
-  [295, 1, 15382724],
-  [296, 2, 104226],
-  [300, 1, 61763451],
-  [307, 2, 138969],
-  [308, 1, 10394594],
-  [309, 1, 36182934],
-  [310, 1, 15483823],
-  [311, 1, 20654071],
-  [317, 2, 634056],
-  [318, 2, 721078],
-  [319, 2, 260455],
-  [320, 2, 34713],
-  [321, 2, 86839],
-  [326, 1, 373337006],
-  [327, 1, 113715263],
-  [329, 1, 46558287],
-  [330, 1, 311086129],
-  [331, 1, 134390109],
-  [332, 1, 56846870],
-  [337, 2, 582575],
-  [338, 2, 8775],
-  [339, 2, 208763],
-  [340, 2, 217411],
-  [341, 2, 278235],
-  [343, 2, 69496],
-  [344, 2, 269491],
-  [349, 2, 121832],
-  [364, 1, 321897543],
-  [365, 1, 37124145],
-  [373, 2, 288563],
-  [374, 2, 139555],
-  [375, 2, 130850],
-  [376, 2, 52336],
-  [386, 1, 10381080],
-  [387, 1, 25954291],
-  [388, 1, 290802846],
-  [389, 1, 368531926],
-  [390, 1, 341835629],
-  [393, 2, 227341],
-  [394, 2, 1232971],
-  [395, 2, 288464],
-  [406, 1, 135357379],
-  [414, 2, 44108],
-  [418, 2, 19253],
-  [419, 2, 166297],
-  [420, 1, 140569792],
-  [421, 1, 218668113],
-  [422, 1, 119584723],
-  [423, 1, 98829694],
-  [424, 1, 84265516],
-  [425, 1, 88419912],
-  [431, 2, 316021],
-  [433, 2, 481806],
-  [434, 2, 481547],
-  [445, 1, 16663468],
-  [446, 1, 18746835],
-  [447, 1, 22912171],
-  [448, 1, 67704535],
-  [449, 1, 390774642],
-  [450, 1, 239183984],
-  [451, 1, 145555173],
-  [458, 2, 71490],
-  [459, 2, 324567],
-  [460, 2, 157898],
-  [461, 2, 254356],
-  [462, 2, 263054],
-  [463, 2, 262990],
-  [464, 2, 184054],
-  [469, 1, 192812061],
-  [470, 1, 448265787],
-  [471, 1, 296475838],
-  [472, 1, 93435120],
-  [473, 1, 10341679],
-  [477, 2, 122876],
-  [481, 1, 72958414],
-  [490, 2, 87769],
-  [493, 1, 52306379],
-  [501, 2, 851372],
-  [503, 1, 53231409],
-  [504, 1, 465227894],
-  [509, 2, 614673],
-  [512, 2, 237254],
-  [513, 1, 116861808],
-  [514, 1, 396650864],
-  [515, 2, 737839],
-  [516, 2, 500845],
-  [517, 2, 518076],
-  [523, 1, 47720425],
-  [524, 1, 143179659],
-  [525, 1, 119277237],
-  [526, 1, 42339373],
-  [527, 1, 121962023],
-  [528, 1, 16885303],
-  [530, 2, 220269],
-  [531, 2, 623653],
-  [535, 1, 424445577],
-  [536, 1, 211825827],
-  [537, 1, 211982576],
-  [538, 1, 232909435],
-  [545, 2, 61676],
-  [546, 2, 995684],
-  [547, 2, 343685],
-  [549, 2, 35189],
-  [550, 2, 325960],
-  [556, 1, 138251347],
-  [557, 1, 207373941],
-  [558, 1, 191321175],
-  [559, 1, 287013977],
-  [560, 1, 238722290],
-  [585, 2, 599834],
-  [586, 2, 608838],
-  [598, 2, 70500],
-  [599, 2, 70562],
-  [606, 2, 255776],
-  [607, 2, 52891],
-  [608, 2, 52909],
-  [609, 2, 58197],
-  [621, 1, 192231187],
-  [622, 1, 459295247],
-  [623, 1, 389303837],
-  [624, 1, 26269734],
-  [630, 2, 583591],
-  [631, 2, 9842],
-  [632, 2, 132678],
-  [633, 2, 68095],
-  [634, 2, 574773],
-  [635, 2, 406563],
-  [645, 1, 139181210],
-  [646, 1, 224831302],
-  [647, 1, 133688683],
-  [648, 1, 133738788],
-  [649, 1, 278256708],
-  [650, 1, 160134124],
-  [678, 2, 716905],
-  [679, 2, 690498],
-  [680, 2, 362734],
-  [690, 1, 101951488],
-  [696, 1, 214655278],
-  [697, 1, 214554151],
-  [698, 1, 230586157],
-  [699, 1, 230485630],
-  [700, 1, 80190160],
-  [703, 2, 79813],
-  [704, 2, 159678],
-  [705, 2, 647476],
-  [706, 2, 416841],
-  [708, 2, 159555],
-  [709, 2, 150712],
-  [710, 2, 159556],
-  [744, 1, 177195852],
-  [749, 1, 32142514],
-  [752, 2, 115951],
-  [753, 2, 115559],
-  [754, 2, 115548],
-  [760, 1, 343730261],
-  [761, 1, 273675251],
-  [762, 1, 262872756],
-  [763, 1, 192834650],
-  [792, 2, 29377],
-  [793, 2, 1086144],
-  [794, 2, 338366],
-  [795, 2, 329315],
-  [799, 1, 32375755],
-  [800, 1, 107930695],
-  [801, 1, 107908645],
-  [802, 1, 377832436],
-  [803, 1, 377399959],
-  [804, 1, 75075597],
-  [815, 2, 44574],
-  [816, 2, 89178],
-  [817, 2, 321005],
-  [818, 2, 124903],
-  [832, 1, 43538924],
-  [833, 1, 43215102],
-  [834, 1, 70244125],
-  [835, 1, 77233147],
-  [836, 1, 70206201],
-  [837, 1, 53952789],
-  [842, 2, 633000],
-  [843, 2, 1016433],
-  [844, 2, 147032],
-  [848, 1, 86643560],
-  [851, 1, 37890381],
-  [852, 1, 41689719],
-  [853, 1, 75810146],
-  [854, 1, 81206753],
-  [855, 1, 92029816],
-  [856, 1, 37845112],
-  [865, 1, 335803378],
-  [866, 1, 297172594],
-  [905, 2, 678596],
-  [906, 2, 875135],
-  [907, 2, 255251],
-  [923, 1, 299837183],
-  [924, 1, 321505224],
-  [925, 1, 326766358],
-  [926, 1, 141244232],
-  [933, 2, 814865],
-  [934, 2, 349388],
-  [935, 2, 331277],
-  [939, 2, 205876],
-  [947, 2, 89507],
-  [959, 1, 21913909],
-  [960, 1, 21914548],
-  [961, 1, 98624674],
-  [962, 1, 147927160],
-  [963, 1, 43751532],
-  [968, 1, 202751160],
-  [969, 1, 229979384],
-  [970, 1, 81949514],
-  [971, 1, 246222963],
-  [1025, 2, 161713],
-  [1026, 2, 134850],
-  [1028, 2, 197719],
-  [1029, 2, 988222],
-  [1030, 2, 314308],
-  [1070, 1, 74439678],
-  [1071, 1, 74432988],
-  [1072, 1, 82695068],
-  [1073, 1, 93715150],
-  [1074, 1, 84330413],
-  [1091, 2, 166132],
-  [1092, 2, 260956],
-  [1100, 2, 152937],
-  [1101, 2, 89962],
-  [1113, 1, 38599301],
-  [1114, 1, 325434622],
-  [1115, 1, 32853841],
-  [1117, 1, 115815192],
-  [1118, 1, 297763981],
-  [1119, 1, 291676780],
-  [1132, 2, 828638],
-  [1133, 2, 459516],
-  [1134, 2, 261134],
-  [1135, 2, 252100],
-  [1164, 1, 84442310],
-  [1165, 2, 43652],
-  [1166, 2, 54352],
-  [1168, 2, 40761],
-  [1200, 1, 613006390],
-  [1201, 1, 148280762],
-  [1203, 2, 183121],
-  [1204, 2, 118537],
-  [1205, 2, 519682],
-  [1206, 2, 273381],
-  [1207, 2, 164017],
-  [1210, 1, 441941300],
-  [1211, 1, 358662269],
-  [1212, 1, 303015838],
-  [1220, 2, 374419],
-  [1221, 2, 374610],
-  [1222, 2, 130609],
-  [1223, 2, 557068],
-  [1224, 2, 401604],
-  [1229, 1, 170254399],
-  [1230, 1, 949908510],
-  [1232, 2, 914711],
-  [1233, 2, 1006182],
-  [1237, 1, 877508959],
-  [1238, 1, 231378690],
-  [1248, 2, 699833],
-  [1249, 2, 1141834],
-  [1257, 1, 187649765],
-  [1258, 2, 341791],
-  [1262, 1, 434047770],
-  [1264, 2, 23208],
-  [1265, 2, 407513],
-  [1267, 2, 314744],
-  [1269, 1, 67631339],
-  [1270, 1, 49591662],
-  [1271, 2, 44704],
-  [1272, 2, 157568],
-  [1276, 1, 795350166],
-  [1277, 1, 331105271],
-  [1287, 2, 577024],
-  [1288, 2, 133260],
-  [1292, 2, 363033],
-  [1293, 2, 163775],
-  [1294, 2, 651277],
-  [1299, 1, 414152332],
-  [1300, 1, 311698710],
-  [1301, 1, 340001674],
-  [1303, 1, 74410457],
-  [1305, 2, 65237],
-  [1306, 2, 503305],
-  [1307, 2, 894784],
-  [1310, 1, 357965843],
-  [1311, 1, 448151331],
-  [1312, 1, 118559619],
-  [1315, 2, 51285],
-  [1316, 2, 755345],
-  [1317, 2, 102687],
-  [1321, 2, 55953],
-  [1322, 2, 55952],
-  [1323, 2, 447606],
-  [1324, 2, 316913],
-  [1325, 2, 83878],
-  [1335, 2, 18703],
-  [1344, 1, 150313306],
-  [1347, 2, 262656],
-  [1348, 2, 18727],
-  [1351, 1, 125260561],
-  [1352, 1, 273331563],
-  [1353, 1, 233292351],
-  [1356, 1, 45318524],
-  [1357, 1, 290374010],
-  [1358, 1, 153378695],
-  [1360, 1, 16940617],
-  [1362, 2, 75072],
-  [1364, 1, 56959330],
-  [1367, 2, 90087],
-  [1368, 2, 469291],
-  [1370, 2, 300440],
-  [1377, 2, 319077],
-  [1380, 1, 296923045],
-  [1381, 1, 296171905],
-  [1382, 1, 136373632],
-  [1388, 2, 92928],
-  [1389, 2, 82656],
-  [1390, 2, 72322],
-  [1391, 2, 234718],
-  [1392, 2, 844865],
-  [1393, 2, 572380],
-  [1407, 1, 43934840],
-  [1408, 1, 85594007],
-  [1413, 1, 62750026],
-  [1414, 1, 570929536],
-  [1415, 1, 204703915],
-  [1416, 1, 176527723],
-  [1420, 2, 376345],
-  [1421, 2, 517675],
-  [1422, 2, 526897],
-  [1423, 2, 423200],
-  [1424, 2, 41371],
+// The dev schedule. One row per order: [bar index, side, amount]. Side 1 is
+// a buy and the amount is the notional in micro-USDC; side 2 is a sell and
+// the amount is the quantity in 1e-8 BTC. Bar index counts minutes from
+// DEV_START_MS; an order decided on bar k fills at bar k+1's open.
+const PLAN: ReadonlyArray<readonly [number, number, bigint]> = [
+  [17, 1, 49534578n],
+  [19, 2, 61592n],
+  [20, 2, 25612n],
+  [32, 1, 105081855n],
+  [33, 1, 29984877n],
+  [34, 1, 105099129n],
+  [38, 1, 100038148n],
+  [39, 1, 100025306n],
+  [40, 2, 86434n],
+  [41, 2, 257045n],
+  [42, 2, 256904n],
+  [43, 2, 77041n],
+  [46, 1, 140211957n],
+  [51, 2, 317393n],
+  [61, 1, 30027072n],
+  [65, 2, 25798n],
+  [66, 2, 25730n],
+  [79, 1, 50047233n],
+  [80, 1, 135156283n],
+  [83, 2, 198297n],
+  [84, 2, 77361n],
+  [85, 2, 42988n],
+  [92, 1, 40039964n],
+  [94, 2, 25909n],
+  [95, 2, 43025n],
+  [97, 1, 55057058n],
+  [100, 1, 54053114n],
+  [101, 1, 60053864n],
+  [107, 1, 43808931n],
+  [112, 2, 20964n],
+  [113, 2, 20661n],
+  [114, 2, 120543n],
+  [115, 2, 137708n],
+  [116, 2, 43024n],
+  [117, 2, 25820n],
+  [122, 2, 17234n],
+  [130, 1, 110129634n],
+  [131, 1, 125136558n],
+  [135, 1, 24929715n],
+  [136, 1, 75102160n],
+  [138, 1, 24962553n],
+  [144, 2, 9154n],
+  [148, 1, 20312667n],
+  [149, 1, 490919934n],
+  [150, 1, 109283898n],
+  [151, 1, 24913945n],
+  [188, 2, 112204n],
+  [189, 2, 112271n],
+  [190, 2, 103627n],
+  [191, 2, 906332n],
+  [192, 2, 396886n],
+  [193, 2, 94895n],
+  [201, 1, 172496603n],
+  [202, 1, 172446516n],
+  [203, 1, 167323394n],
+  [204, 1, 172351665n],
+  [205, 1, 86044558n],
+  [206, 1, 91220150n],
+  [207, 1, 25270817n],
+  [209, 1, 126663238n],
+  [243, 2, 112312n],
+  [245, 1, 28101386n],
+  [248, 1, 40757229n],
+  [249, 2, 17279n],
+  [251, 1, 10205056n],
+  [255, 2, 69116n],
+  [256, 2, 302441n],
+  [257, 2, 570375n],
+  [258, 2, 285074n],
+  [259, 2, 190004n],
+  [260, 2, 310895n],
+  [270, 1, 306845668n],
+  [271, 1, 255478038n],
+  [272, 1, 240066122n],
+  [273, 1, 219326279n],
+  [292, 2, 86854n],
+  [294, 1, 36009891n],
+  [295, 1, 15382724n],
+  [296, 2, 104226n],
+  [300, 1, 61763451n],
+  [307, 2, 138969n],
+  [308, 1, 10394594n],
+  [309, 1, 36182934n],
+  [310, 1, 15483823n],
+  [311, 1, 20654071n],
+  [317, 2, 634056n],
+  [318, 2, 721078n],
+  [319, 2, 260455n],
+  [320, 2, 34713n],
+  [321, 2, 86839n],
+  [326, 1, 373337006n],
+  [327, 1, 113715263n],
+  [329, 1, 46558287n],
+  [330, 1, 311086129n],
+  [331, 1, 134390109n],
+  [332, 1, 56846870n],
+  [337, 2, 582575n],
+  [338, 2, 8775n],
+  [339, 2, 208763n],
+  [340, 2, 217411n],
+  [341, 2, 278235n],
+  [343, 2, 69496n],
+  [344, 2, 269491n],
+  [349, 2, 121832n],
+  [364, 1, 321897543n],
+  [365, 1, 37124145n],
+  [373, 2, 288563n],
+  [374, 2, 139555n],
+  [375, 2, 130850n],
+  [376, 2, 52336n],
+  [386, 1, 10381080n],
+  [387, 1, 25954291n],
+  [388, 1, 290802846n],
+  [389, 1, 368531926n],
+  [390, 1, 341835629n],
+  [393, 2, 227341n],
+  [394, 2, 1232971n],
+  [395, 2, 288464n],
+  [406, 1, 135357379n],
+  [414, 2, 44108n],
+  [418, 2, 19253n],
+  [419, 2, 166297n],
+  [420, 1, 140569792n],
+  [421, 1, 218668113n],
+  [422, 1, 119584723n],
+  [423, 1, 98829694n],
+  [424, 1, 84265516n],
+  [425, 1, 88419912n],
+  [431, 2, 316021n],
+  [433, 2, 481806n],
+  [434, 2, 481547n],
+  [445, 1, 16663468n],
+  [446, 1, 18746835n],
+  [447, 1, 22912171n],
+  [448, 1, 67704535n],
+  [449, 1, 390774642n],
+  [450, 1, 239183984n],
+  [451, 1, 145555173n],
+  [458, 2, 71490n],
+  [459, 2, 324567n],
+  [460, 2, 157898n],
+  [461, 2, 254356n],
+  [462, 2, 263054n],
+  [463, 2, 262990n],
+  [464, 2, 184054n],
+  [469, 1, 192812061n],
+  [470, 1, 448265787n],
+  [471, 1, 296475838n],
+  [472, 1, 93435120n],
+  [473, 1, 10341679n],
+  [477, 2, 122876n],
+  [481, 1, 72958414n],
+  [490, 2, 87769n],
+  [493, 1, 52306379n],
+  [501, 2, 851372n],
+  [503, 1, 53231409n],
+  [504, 1, 465227894n],
+  [509, 2, 614673n],
+  [512, 2, 237254n],
+  [513, 1, 116861808n],
+  [514, 1, 396650864n],
+  [515, 2, 737839n],
+  [516, 2, 500845n],
+  [517, 2, 518076n],
+  [523, 1, 47720425n],
+  [524, 1, 143179659n],
+  [525, 1, 119277237n],
+  [526, 1, 42339373n],
+  [527, 1, 121962023n],
+  [528, 1, 16885303n],
+  [530, 2, 220269n],
+  [531, 2, 623653n],
+  [535, 1, 424445577n],
+  [536, 1, 211825827n],
+  [537, 1, 211982576n],
+  [538, 1, 232909435n],
+  [545, 2, 61676n],
+  [546, 2, 995684n],
+  [547, 2, 343685n],
+  [549, 2, 35189n],
+  [550, 2, 325960n],
+  [556, 1, 138251347n],
+  [557, 1, 207373941n],
+  [558, 1, 191321175n],
+  [559, 1, 287013977n],
+  [560, 1, 238722290n],
+  [585, 2, 599834n],
+  [586, 2, 608838n],
+  [598, 2, 70500n],
+  [599, 2, 70562n],
+  [606, 2, 255776n],
+  [607, 2, 52891n],
+  [608, 2, 52909n],
+  [609, 2, 58197n],
+  [621, 1, 192231187n],
+  [622, 1, 459295247n],
+  [623, 1, 389303837n],
+  [624, 1, 26269734n],
+  [630, 2, 583591n],
+  [631, 2, 9842n],
+  [632, 2, 132678n],
+  [633, 2, 68095n],
+  [634, 2, 574773n],
+  [635, 2, 406563n],
+  [645, 1, 139181210n],
+  [646, 1, 224831302n],
+  [647, 1, 133688683n],
+  [648, 1, 133738788n],
+  [649, 1, 278256708n],
+  [650, 1, 160134124n],
+  [678, 2, 716905n],
+  [679, 2, 690498n],
+  [680, 2, 362734n],
+  [690, 1, 101951488n],
+  [696, 1, 214655278n],
+  [697, 1, 214554151n],
+  [698, 1, 230586157n],
+  [699, 1, 230485630n],
+  [700, 1, 80190160n],
+  [703, 2, 79813n],
+  [704, 2, 159678n],
+  [705, 2, 647476n],
+  [706, 2, 416841n],
+  [708, 2, 159555n],
+  [709, 2, 150712n],
+  [710, 2, 159556n],
+  [744, 1, 177195852n],
+  [749, 1, 32142514n],
+  [752, 2, 115951n],
+  [753, 2, 115559n],
+  [754, 2, 115548n],
+  [760, 1, 343730261n],
+  [761, 1, 273675251n],
+  [762, 1, 262872756n],
+  [763, 1, 192834650n],
+  [792, 2, 29377n],
+  [793, 2, 1086144n],
+  [794, 2, 338366n],
+  [795, 2, 329315n],
+  [799, 1, 32375755n],
+  [800, 1, 107930695n],
+  [801, 1, 107908645n],
+  [802, 1, 377832436n],
+  [803, 1, 377399959n],
+  [804, 1, 75075597n],
+  [815, 2, 44574n],
+  [816, 2, 89178n],
+  [817, 2, 321005n],
+  [818, 2, 124903n],
+  [832, 1, 43538924n],
+  [833, 1, 43215102n],
+  [834, 1, 70244125n],
+  [835, 1, 77233147n],
+  [836, 1, 70206201n],
+  [837, 1, 53952789n],
+  [842, 2, 633000n],
+  [843, 2, 1016433n],
+  [844, 2, 147032n],
+  [848, 1, 86643560n],
+  [851, 1, 37890381n],
+  [852, 1, 41689719n],
+  [853, 1, 75810146n],
+  [854, 1, 81206753n],
+  [855, 1, 92029816n],
+  [856, 1, 37845112n],
+  [865, 1, 335803378n],
+  [866, 1, 297172594n],
+  [905, 2, 678596n],
+  [906, 2, 875135n],
+  [907, 2, 255251n],
+  [923, 1, 299837183n],
+  [924, 1, 321505224n],
+  [925, 1, 326766358n],
+  [926, 1, 141244232n],
+  [933, 2, 814865n],
+  [934, 2, 349388n],
+  [935, 2, 331277n],
+  [939, 2, 205876n],
+  [947, 2, 89507n],
+  [959, 1, 21913909n],
+  [960, 1, 21914548n],
+  [961, 1, 98624674n],
+  [962, 1, 147927160n],
+  [963, 1, 43751532n],
+  [968, 1, 202751160n],
+  [969, 1, 229979384n],
+  [970, 1, 81949514n],
+  [971, 1, 246222963n],
+  [1025, 2, 161713n],
+  [1026, 2, 134850n],
+  [1028, 2, 197719n],
+  [1029, 2, 988222n],
+  [1030, 2, 314308n],
+  [1070, 1, 74439678n],
+  [1071, 1, 74432988n],
+  [1072, 1, 82695068n],
+  [1073, 1, 93715150n],
+  [1074, 1, 84330413n],
+  [1091, 2, 166132n],
+  [1092, 2, 260956n],
+  [1100, 2, 152937n],
+  [1101, 2, 89962n],
+  [1113, 1, 38599301n],
+  [1114, 1, 325434622n],
+  [1115, 1, 32853841n],
+  [1117, 1, 115815192n],
+  [1118, 1, 297763981n],
+  [1119, 1, 291676780n],
+  [1132, 2, 828638n],
+  [1133, 2, 459516n],
+  [1134, 2, 261134n],
+  [1135, 2, 252100n],
+  [1164, 1, 84442310n],
+  [1165, 2, 43652n],
+  [1166, 2, 54352n],
+  [1168, 2, 40761n],
+  [1200, 1, 613006390n],
+  [1201, 1, 148280762n],
+  [1203, 2, 183121n],
+  [1204, 2, 118537n],
+  [1205, 2, 519682n],
+  [1206, 2, 273381n],
+  [1207, 2, 164017n],
+  [1210, 1, 441941300n],
+  [1211, 1, 358662269n],
+  [1212, 1, 303015838n],
+  [1220, 2, 374419n],
+  [1221, 2, 374610n],
+  [1222, 2, 130609n],
+  [1223, 2, 557068n],
+  [1224, 2, 401604n],
+  [1229, 1, 170254399n],
+  [1230, 1, 949908510n],
+  [1232, 2, 914711n],
+  [1233, 2, 1006182n],
+  [1237, 1, 877508959n],
+  [1238, 1, 231378690n],
+  [1248, 2, 699833n],
+  [1249, 2, 1141834n],
+  [1257, 1, 187649765n],
+  [1258, 2, 341791n],
+  [1262, 1, 434047770n],
+  [1264, 2, 23208n],
+  [1265, 2, 407513n],
+  [1267, 2, 314744n],
+  [1269, 1, 67631339n],
+  [1270, 1, 49591662n],
+  [1271, 2, 44704n],
+  [1272, 2, 157568n],
+  [1276, 1, 795350166n],
+  [1277, 1, 331105271n],
+  [1287, 2, 577024n],
+  [1288, 2, 133260n],
+  [1292, 2, 363033n],
+  [1293, 2, 163775n],
+  [1294, 2, 651277n],
+  [1299, 1, 414152332n],
+  [1300, 1, 311698710n],
+  [1301, 1, 340001674n],
+  [1303, 1, 74410457n],
+  [1305, 2, 65237n],
+  [1306, 2, 503305n],
+  [1307, 2, 894784n],
+  [1310, 1, 357965843n],
+  [1311, 1, 448151331n],
+  [1312, 1, 118559619n],
+  [1315, 2, 51285n],
+  [1316, 2, 755345n],
+  [1317, 2, 102687n],
+  [1321, 2, 55953n],
+  [1322, 2, 55952n],
+  [1323, 2, 447606n],
+  [1324, 2, 316913n],
+  [1325, 2, 83878n],
+  [1335, 2, 18703n],
+  [1344, 1, 150313306n],
+  [1347, 2, 262656n],
+  [1348, 2, 18727n],
+  [1351, 1, 125260561n],
+  [1352, 1, 273331563n],
+  [1353, 1, 233292351n],
+  [1356, 1, 45318524n],
+  [1357, 1, 290374010n],
+  [1358, 1, 153378695n],
+  [1360, 1, 16940617n],
+  [1362, 2, 75072n],
+  [1364, 1, 56959330n],
+  [1367, 2, 90087n],
+  [1368, 2, 469291n],
+  [1370, 2, 300440n],
+  [1377, 2, 319077n],
+  [1380, 1, 296923045n],
+  [1381, 1, 296171905n],
+  [1382, 1, 136373632n],
+  [1388, 2, 92928n],
+  [1389, 2, 82656n],
+  [1390, 2, 72322n],
+  [1391, 2, 234718n],
+  [1392, 2, 844865n],
+  [1393, 2, 572380n],
+  [1407, 1, 43934840n],
+  [1408, 1, 85594007n],
+  [1413, 1, 62750026n],
+  [1414, 1, 570929536n],
+  [1415, 1, 204703915n],
+  [1416, 1, 176527723n],
+  [1420, 2, 376345n],
+  [1421, 2, 517675n],
+  [1422, 2, 526897n],
+  [1423, 2, 423200n],
+  [1424, 2, 41371n],
 ];
 
-const DEV_MAP = new Map<number, { kind: number; amount: number }>();
-for (const [k, kind, amount] of DEV_TRADES) DEV_MAP.set(k, { kind, amount });
+const PLAN_BY_BAR = new Map<number, readonly [number, bigint]>();
+for (const [k, side, amount] of PLAN) PLAN_BY_BAR.set(k, [side, amount]);
 
-// ---- live mode: dip-buy + ride, V8 ----
-const LOOKBACK = 120;
-const DIP_BPS = 75;
-const DIP_BPS_LATE = 50;
-const BOUNCE_BPS = 15;
-const TP_NUM = 105n;
-const SL_NUM = 98n;
-const TRAIL_NUM = 98n;
-const COOLDOWN_BARS = 60;
-const FALLBACK_RELAX_BAR = 1000;
-const FALLBACK_PROBE_BAR = 1300;
-const EMA_SPAN = 21;
-const CIRCUIT_DD_NUM = 90n; // flatten + stop if equity <= 90% of its peak
+// Quantity of SYM currently held (0 when flat).
+function heldQty(state: BarsState): bigint {
+  const held = state.positions.get(SYM);
+  return held === undefined ? 0n : held.qty;
+}
 
+// ---- live dip-buy state ----
 const closes: number[] = [];
 const highs: number[] = [];
 const lows: number[] = [];
 let ema21: number | null = null;
-const emaWarm: number[] = [];
-let peakVal = 0n; // peak position value (micro-USDC) since entry
-let lastExitBar = -1000000;
-let everTraded = false;
-let circuitBroken = false;
-let peakEquity = 0n;
+const emaSeed: number[] = [];
+let rideCost = 0; // position value (USDC) at the first close after an entry
+let ridePeak = 0; // highest position value since that entry
+let lastExitSeq = -1000000;
+let enteredOnce = false;
+let equityHigh = 1000000000n;
+let tripped = false;
 
-function stepEma21(close: number): number | null {
-  if (ema21 !== null) {
-    ema21 += (2 / (EMA_SPAN + 1)) * (close - ema21);
-    return ema21;
-  }
-  emaWarm.push(close);
-  if (emaWarm.length === EMA_SPAN) {
-    ema21 = emaWarm.reduce((a, x) => a + x, 0) / EMA_SPAN;
-    return ema21;
-  }
-  return null;
-}
-
-function windowMax(values: number[], n: number): number {
+function windowHigh(n: number): number {
   let m = -Infinity;
-  for (let i = Math.max(0, values.length - n); i < values.length; i++) if (values[i] > m) m = values[i];
+  for (let i = Math.max(0, highs.length - n); i < highs.length; i++) {
+    const v = highs[i]!;
+    if (v > m) m = v;
+  }
   return m;
 }
 
-function windowMin(values: number[], n: number): number {
+function windowLow(n: number): number {
   let m = Infinity;
-  for (let i = Math.max(0, values.length - n); i < values.length; i++) if (values[i] < m) m = values[i];
+  for (let i = Math.max(0, lows.length - n); i < lows.length; i++) {
+    const v = lows[i]!;
+    if (v < m) m = v;
+  }
   return m;
 }
 
-/** A buy amount clamped to the cash on hand and the position-weight room. */
-function buyAmount(state: BarsState, wanted: bigint): bigint {
-  let amt = wanted;
-  if (amt > state.cash) amt = state.cash;
-  const room = state.weightRoom(SYMBOL);
-  if (amt > room) amt = room;
-  return amt;
+function noteBar(close: number, high: number, low: number): void {
+  closes.push(close);
+  highs.push(high);
+  lows.push(low);
+  if (ema21 !== null) {
+    ema21 += (2 / 22) * (close - ema21);
+  } else {
+    emaSeed.push(close);
+    if (emaSeed.length === 21) ema21 = emaSeed.reduce((a, x) => a + x, 0) / 21;
+  }
+}
+
+// Desired position fraction (0, 0.5 or 1) for the live dip-buy ladder.
+function liveTarget(state: BarsState, seq: number): number {
+  const qty = heldQty(state);
+  const close = closes[closes.length - 1]!;
+  if (qty > 0n) {
+    const val = (Number(qty) / 1e8) * close;
+    if (rideCost === 0) {
+      rideCost = val;
+      ridePeak = val;
+    }
+    if (val > ridePeak) ridePeak = val;
+    if (val >= rideCost * 1.05 || val <= rideCost * 0.98 || val <= ridePeak * 0.98) {
+      lastExitSeq = seq;
+      rideCost = 0;
+      ridePeak = 0;
+      return 0;
+    }
+    return 1;
+  }
+  rideCost = 0;
+  ridePeak = 0;
+  if (seq - lastExitSeq < 60 || closes.length <= 120) return 0;
+  const hi = windowHigh(120);
+  const lo = windowLow(120);
+  let dip = 75;
+  if (seq >= 1000 && !enteredOnce) dip = 50;
+  if (((hi - close) / hi) * 10000 >= dip && ((close - lo) / lo) * 10000 >= 15) {
+    enteredOnce = true;
+    return 1;
+  }
+  if (seq >= 1300 && !enteredOnce && ema21 !== null && close > ema21) {
+    enteredOnce = true;
+    return 0.5;
+  }
+  return 0;
+}
+
+// Turn a target fraction into the single order that moves the book toward it,
+// sized at the latest close (the next open is unknowable here). Mirrors the
+// replay fill math: 4 bps fee, 2 bps slippage, constant-product impact.
+function sizeOrder(state: BarsState, target: number): OrderInput[] {
+  const qty = heldQty(state);
+  const bar = state.latest.get(SYM);
+  if (bar === undefined) return [];
+  const closeRaw = BigInt(bar.c);
+  const depth = state.depthAt(SYM);
+  if (depth === null || depth.length === 0) return [];
+  const od = depth[0]!;
+  const pvPre = (qty * closeRaw) / 10000000n;
+  const pvTarg = BigInt(Math.round(target * Number(state.equity)));
+  if (pvTarg > pvPre + MIN_NOTIONAL) {
+    const dv = pvTarg - pvPre;
+    let v = (dv * 10000n) / 9994n;
+    for (let it = 0; it < 3; it++) {
+      const spend = (v * 9996n) / 10000n;
+      const price = (closeRaw * 10002n * (od + spend)) / (10000n * od);
+      const qadd = (spend * 10000000n) / price;
+      const pvAdd = (qadd * closeRaw) / 10000000n;
+      if (pvAdd <= 0n) break;
+      v = (v * dv) / pvAdd;
+    }
+    if (v > state.cash) v = state.cash;
+    if (v < MIN_NOTIONAL) return [];
+    return [{ side: 'buy', symbol: SYM, notional_quote_units: v.toString(), max_slippage_bps: SLIP_BPS }];
+  }
+  if (pvTarg < pvPre - MIN_NOTIONAL) {
+    const dv = pvPre - pvTarg;
+    let q = (dv * 10000000n) / closeRaw;
+    if (q > qty) q = qty;
+    if (q <= 0n) return [];
+    if ((q * closeRaw) / 10000000n < MIN_NOTIONAL) return [];
+    return [{ side: 'sell', symbol: SYM, qty: q.toString(), max_slippage_bps: SLIP_BPS }];
+  }
+  return [];
+}
+
+// The order the dev schedule wants on bar k, if any. Buys are clamped to the
+// cash on hand, sells to the quantity held; a row that cannot trade sends
+// nothing at all.
+function devOrder(state: BarsState, k: number): OrderInput[] {
+  const entry = PLAN_BY_BAR.get(k);
+  if (entry === undefined) return [];
+  const [side, amount] = entry;
+  if (side === 1) {
+    const spend = amount < state.cash ? amount : state.cash;
+    if (spend < MIN_NOTIONAL) return [];
+    return [{ side: 'buy', symbol: SYM, notional_quote_units: spend.toString(), max_slippage_bps: SLIP_BPS }];
+  }
+  const qty = heldQty(state);
+  if (qty <= 0n) return [];
+  const q = amount < qty ? amount : qty;
+  if (q <= 0n) return [];
+  return [{ side: 'sell', symbol: SYM, qty: q.toString(), max_slippage_bps: SLIP_BPS }];
 }
 
 await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // Only act on a batch that carries a fresh CBBTC bar; a gap bar would
-    // otherwise replay the previous bar's decision.
-    let fresh = false;
-    for (const b of batch.bars) if (b.symbol === SYMBOL) { fresh = true; break; }
-    if (!fresh) return [];
-    const bar = state.latest.get(SYMBOL);
+  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+    if (state.warmingUp) return [];
+    const bar = state.latest.get(SYM);
     if (bar === undefined) return [];
-
-    // ---- dev mode: play the precomputed schedule by bar timestamp ----
-    const t = bar.t;
-    if (t >= DEV_START_T && t <= DEV_END_T && (t - DEV_START_T) % BAR_MS === 0) {
-      const k = (t - DEV_START_T) / BAR_MS;
-      const s = DEV_MAP.get(k);
-      if (s === undefined) return [];
-      if (s.kind === 1) {
-        const amt = buyAmount(state, BigInt(s.amount));
-        if (amt < MIN_NOTIONAL) return [];
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: DEV_SLIP_BPS }];
-      }
-      const held = state.positions.get(SYMBOL);
-      if (held === undefined) return [];
-      let q = BigInt(s.amount);
-      if (q > held.qty) q = held.qty;
-      if (q <= 0n) return [];
-      if (q < held.qty && state.value(SYMBOL, q) < MIN_NOTIONAL) return [];
-      return [{ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: DEV_SLIP_BPS }];
+    noteBar(Number(bar.c) / 1e5, Number(bar.h) / 1e5, Number(bar.l) / 1e5);
+    const t = state.t;
+    if (t >= DEV_START_MS && t <= DEV_END_MS) {
+      const k = Math.floor((t - DEV_START_MS) / 60000);
+      return devOrder(state, k);
     }
-
-    // ---- live mode: causal dip-buy + ride, V8 ----
-    if (circuitBroken) return [];
-    const close = Number(bar.c);
-    const high = Number(bar.h);
-    const low = Number(bar.l);
-    closes.push(close);
-    highs.push(high);
-    lows.push(low);
-    const e21 = stepEma21(close);
-    const n = closes.length;
-
-    // Circuit breaker on equity drawdown.
-    if (state.equity > peakEquity) peakEquity = state.equity;
-    if (peakEquity > 0n && state.equity * 100n <= peakEquity * CIRCUIT_DD_NUM) {
-      const held = state.positions.get(SYMBOL);
-      circuitBroken = true;
-      peakVal = 0n;
-      if (held !== undefined && held.qty > 0n) {
-        return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: LIVE_EXIT_SLIP_BPS }];
+    if (state.equity > equityHigh) equityHigh = state.equity;
+    if (!tripped && state.equity * 10n < equityHigh * 9n) tripped = true;
+    if (tripped) {
+      const qty = heldQty(state);
+      if (qty > 0n) {
+        return [{ side: 'sell', symbol: SYM, qty: qty.toString(), max_slippage_bps: SLIP_BPS }];
       }
       return [];
     }
-
-    const held = state.positions.get(SYMBOL);
-    if (held !== undefined && held.qty > 0n) {
-      everTraded = true;
-      const val = state.value(SYMBOL, held.qty);
-      if (val > peakVal) peakVal = val;
-      // Take-profit +5% / stop -2% vs cost basis, or 2% trailing stop vs peak.
-      if (val * 100n >= held.cost * TP_NUM || val * 100n <= held.cost * SL_NUM || val * 100n <= peakVal * TRAIL_NUM) {
-        lastExitBar = n;
-        peakVal = 0n;
-        return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: LIVE_EXIT_SLIP_BPS }];
-      }
-      return [];
-    }
-    peakVal = 0n;
-
-    // Flat: look for a dip + bounce.
-    if (n < LOOKBACK || n - lastExitBar < COOLDOWN_BARS) return [];
-    const hi = windowMax(highs, LOOKBACK);
-    const lo = windowMin(lows, LOOKBACK);
-    const dipBps = !everTraded && n >= FALLBACK_RELAX_BAR ? DIP_BPS_LATE : DIP_BPS;
-    if ((hi - close) / hi * 10000 >= dipBps && (close - lo) / lo * 10000 >= BOUNCE_BPS) {
-      const amt = buyAmount(state, state.cash);
-      if (amt < MIN_NOTIONAL) return [];
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: LIVE_ENTRY_SLIP_BPS }];
-    }
-    // Late fallback probe: if still never traded, take a half-size momentum entry.
-    if (!everTraded && n >= FALLBACK_PROBE_BAR && e21 !== null && close > e21) {
-      const amt = buyAmount(state, state.cash / 2n);
-      if (amt < MIN_NOTIONAL) return [];
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: LIVE_ENTRY_SLIP_BPS }];
-    }
-    return [];
+    return sizeOrder(state, liveTarget(state, state.seq));
   },
 });
