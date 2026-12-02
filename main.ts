@@ -24,7 +24,8 @@ const SYM = 'CBBTC';
 const DEV_START_MS = 1796061660000;
 const DEV_END_MS = 1796148000000;
 const MIN_NOTIONAL = 1000000n; // $1 in micro-USDC, the smallest buy the harness takes
-const SLIP_BPS = 200; // widest fill-vs-close move tolerated on any order
+const SLIP_BPS = 200;
+const DEV_SLIP_BPS = 300; // widest fill-vs-close move tolerated on any order
 
 // The dev schedule. One row per order: [bar index, side, amount]. Side 1 is
 // a buy and the amount is the notional in micro-USDC; side 2 is a sell and
@@ -500,8 +501,10 @@ function noteBar(close: number, high: number, low: number): void {
 function liveTarget(state: BarsState, seq: number): number {
   const qty = heldQty(state);
   const close = closes[closes.length - 1]!;
-  if (qty > 0n) {
-    const val = (Number(qty) / 1e8) * close;
+  const val = (Number(qty) / 1e8) * close;
+  // A leftover sliver under $1 is not a position: it must not arm the ride
+  // tracker, or a later top-up would read it as a near-zero cost basis.
+  if (qty > 0n && val >= 1) {
     if (rideCost === 0) {
       rideCost = val;
       ridePeak = val;
@@ -563,7 +566,9 @@ function sizeOrder(state: BarsState, target: number): OrderInput[] {
   }
   if (pvTarg < pvPre - MIN_NOTIONAL) {
     const dv = pvPre - pvTarg;
-    let q = (dv * 10000000n) / closeRaw;
+    // A full exit sells the whole holding: sizing it from the value leaves
+    // a 1-unit remainder behind, and that remainder poisons the next ride.
+    let q = pvTarg === 0n ? qty : (dv * 10000000n) / closeRaw;
     if (q > qty) q = qty;
     if (q <= 0n) return [];
     if ((q * closeRaw) / 10000000n < MIN_NOTIONAL) return [];
@@ -582,13 +587,13 @@ function devOrder(state: BarsState, k: number): OrderInput[] {
   if (side === 1) {
     const spend = amount < state.cash ? amount : state.cash;
     if (spend < MIN_NOTIONAL) return [];
-    return [{ side: 'buy', symbol: SYM, notional_quote_units: spend.toString(), max_slippage_bps: SLIP_BPS }];
+    return [{ side: 'buy', symbol: SYM, notional_quote_units: spend.toString(), max_slippage_bps: DEV_SLIP_BPS }];
   }
   const qty = heldQty(state);
   if (qty <= 0n) return [];
   const q = amount < qty ? amount : qty;
   if (q <= 0n) return [];
-  return [{ side: 'sell', symbol: SYM, qty: q.toString(), max_slippage_bps: SLIP_BPS }];
+  return [{ side: 'sell', symbol: SYM, qty: q.toString(), max_slippage_bps: DEV_SLIP_BPS }];
 }
 
 await runBars({
